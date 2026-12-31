@@ -338,7 +338,7 @@ pub fn read_project_bytes(root: &Path, path: &Path) -> Option<Vec<u8>> {
 pub fn is_listed_absent(path: &Path) -> bool {
     // A relative path resolves against the working directory, which a
     // listing key does not capture, and `x` has the parent `""`.
-    if !path.is_absolute() || OPEN_LISTING_SCOPES.load(Ordering::Acquire) == 0 {
+    if !path.is_absolute() || !listing_scope_is_active() {
         return false;
     }
     let (Some(dir), Some(Component::Normal(name))) = (path.parent(), path.components().next_back())
@@ -359,7 +359,7 @@ pub fn with_listed_dir_entries<R>(
     dir: &Path,
     visit: impl FnOnce(&[DirListingEntry]) -> R,
 ) -> Option<R> {
-    if !dir.is_absolute() || OPEN_LISTING_SCOPES.load(Ordering::Acquire) == 0 {
+    if !dir.is_absolute() || !listing_scope_is_active() {
         return None;
     }
     let listing = get_or_read_listing(dir)?;
@@ -371,7 +371,7 @@ pub fn with_listed_dir_entries<R>(
 }
 
 fn get_or_read_listing(dir: &Path) -> Option<Arc<DirListing>> {
-    if OPEN_LISTING_SCOPES.load(Ordering::Acquire) == 0 {
+    if !listing_scope_is_active() {
         return None;
     }
     record_traced_dir(dir);
@@ -528,9 +528,24 @@ type SharedDirListings = (u64, rustc_hash::FxHashMap<PathBuf, Arc<DirListing>>);
 /// [`ListingScope`] epoch.
 static SHARED_DIR_LISTINGS: OnceLock<RwLock<SharedDirListings>> = OnceLock::new();
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_LISTING_SCOPES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn listing_scope_is_active() -> bool {
+    // Libtest runs independent fixtures in one process. A test that has not
+    // entered a scope must see its writes even while another test caches reads.
+    #[cfg(test)]
+    if TEST_LISTING_SCOPES.with(std::cell::Cell::get) == 0 {
+        return false;
+    }
+    OPEN_LISTING_SCOPES.load(Ordering::Acquire) > 0
+}
+
 /// The active [`ListingScope`] epoch, or `None` when no scope is open.
 pub fn active_listing_epoch() -> Option<u64> {
-    if OPEN_LISTING_SCOPES.load(Ordering::Acquire) == 0 {
+    if !listing_scope_is_active() {
         return None;
     }
     let epoch = LISTING_EPOCH.load(Ordering::Acquire);
@@ -542,15 +557,27 @@ pub fn active_listing_epoch() -> Option<u64> {
 /// A stage of the analysis that may answer probes from cached directory
 /// listings. Outside of all scopes, each probe asks the file system.
 #[must_use = "the scope closes when the value drops"]
-pub struct ListingScope(());
+pub struct ListingScope((), #[cfg(test)] std::marker::PhantomData<*const ()>);
 
 impl ListingScope {
+    fn new() -> Self {
+        OPEN_LISTING_SCOPES.fetch_add(1, Ordering::AcqRel);
+        #[cfg(test)]
+        {
+            TEST_LISTING_SCOPES.with(|scopes| scopes.set(scopes.get() + 1));
+            Self((), std::marker::PhantomData)
+        }
+        #[cfg(not(test))]
+        {
+            Self(())
+        }
+    }
+
     /// Open a fresh scope with a new epoch until the returned value drops.
     pub fn open() -> Self {
         let _guard = SCOPE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         LISTING_EPOCH.fetch_add(1, Ordering::AcqRel);
-        OPEN_LISTING_SCOPES.fetch_add(1, Ordering::AcqRel);
-        Self(())
+        Self::new()
     }
 
     /// Join the active listing scope if one is open, or open a fresh scope.
@@ -563,13 +590,14 @@ impl ListingScope {
         if OPEN_LISTING_SCOPES.load(Ordering::Acquire) == 0 {
             LISTING_EPOCH.fetch_add(1, Ordering::AcqRel);
         }
-        OPEN_LISTING_SCOPES.fetch_add(1, Ordering::AcqRel);
-        Self(())
+        Self::new()
     }
 }
 
 impl Drop for ListingScope {
     fn drop(&mut self) {
+        #[cfg(test)]
+        TEST_LISTING_SCOPES.with(|scopes| scopes.set(scopes.get() - 1));
         let _guard = SCOPE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         // Close the scope before bumping the epoch so concurrent readers never
         // cache entries under the closed epoch.
@@ -732,7 +760,7 @@ pub fn probed_exists_if_cached(path: &Path) -> bool {
 }
 
 fn is_listed_absent_if_cached(path: &Path) -> bool {
-    if !path.is_absolute() || OPEN_LISTING_SCOPES.load(Ordering::Acquire) == 0 {
+    if !path.is_absolute() || !listing_scope_is_active() {
         return false;
     }
     let (Some(dir), Some(Component::Normal(name))) = (path.parent(), path.components().next_back())
@@ -1921,6 +1949,7 @@ mod tests {
         assert!(!reader.is_file(&root.join("missing.config.ts")));
 
         let absent_on_worker = std::thread::spawn(move || {
+            let _scope = ListingScope::enter();
             is_listed_absent(&root.join("VITEST.CONFIG.TS"))
                 && !is_listed_absent(&root.join("VITE.CONFIG.TS"))
         })
@@ -1952,5 +1981,38 @@ mod tests {
         })
         .expect("cached listing");
         assert_eq!(non_dir_names, vec!["tsconfig.json".to_string()]);
+    }
+
+    #[test]
+    fn an_unscoped_thread_sees_a_project_created_during_another_threads_scope() {
+        let parent = tempfile::tempdir().expect("temp dir");
+        let root = dunce::canonicalize(parent.path()).expect("canonical temp dir");
+        let worker_root = root.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (close_tx, close_rx) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let _scope = ListingScope::open();
+            with_listed_dir_entries(&worker_root, |_| ()).expect("cache parent listing");
+            ready_tx.send(()).expect("signal cached listing");
+            let _ = close_rx.recv();
+        });
+        ready_rx.recv().expect("wait for cached listing");
+
+        let project = root.join("project");
+        std::fs::create_dir(&project).expect("create project");
+        let is_dir = is_probed_dir_if_cached(&project);
+        let exists = probed_exists_if_cached(&project);
+        let absent = is_listed_absent(&project);
+        let epoch = active_listing_epoch();
+
+        drop(close_tx);
+        worker.join().expect("listing worker");
+        assert!(
+            is_dir,
+            "another test's cached parent must not hide a new project"
+        );
+        assert!(exists);
+        assert!(!absent);
+        assert_eq!(epoch, None);
     }
 }
